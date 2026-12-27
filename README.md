@@ -30,7 +30,7 @@ conversation ledger (branch-local, chunks cut at safe boundaries)
 2. `## State (as of …)` (`STATE.md` verbatim: Goal, Constraints, Plan, Done, Blocked, Next, Open loops)
 3. `## Journey` (descriptive project history)
 4. `## Memory map` (anergy flags + death stubs)
-5. `## Relevant memory` (top-`relevantTopK`, default 5, lexical match against up to 3 recent non-`om.*` user/custom messages + `STATE.md` `## Next`/`## Open loops`; candidates are topic summaries + non-anergic body excerpts, falling back to `STATE.md` lines if no topics exist; omitted if empty)
+5. `## Relevant memory` (top-`relevantTopK`, default 5, length-normalized lexical match `shared / sqrt(max(8, candidateTokens))` against a segment-budgeted query combining `customInstructions`, up to 3 recent non-`om.*` user/custom messages, and `STATE.md` `## Next`/`## Open loops`, capped at 2,000 chars; candidates are topic summaries + non-anergic body excerpts, falling back to `STATE.md` lines if no topics exist; omitted if empty)
 6. `## Observations` (trust-packed within `renderBudgetTokens`, default 18k, then re-sorted chronologically; corrections stay adjacent as `believed:` → `now:` with chains capped at `MAX_BELIEF_CHAIN = 4`)
 7. `## Strats` (one-line procedural cues from `strats/*.md`)
 8. `## Open loops` (repeated recency anchor from `STATE.md`)
@@ -46,16 +46,16 @@ Old v1 ledgers (without `kind`/`sourceEntryId`) automatically fall back to chron
 ## Key features
 
 - **Strictly sequential pipeline:** exactly one worker subprocess (observer or consolidator) runs at a time; consolidator gets priority when due.
-- **Pre-compaction memory barrier:** waits for in-flight observers, drains full unobserved chunks ahead of `tailTokens` (`allowDuringBarrier`, `stopAtTailTokens`), runs a due consolidation (retried once if it fails while compaction waits; background failures do not retry), then renders.
-- **Flush-ack gate:** compaction only evicts chunk ranges covered by `om.observations.recorded` or `om.observations.gap`.
-- **Trust-weighted packing:** `KIND_W × PROV_W × staleness × 0.85^supersessions ÷ tokens` (`src/ledger/trust.ts`); low-trust noise drops first under budget pressure.
-- **Corrections, never deletions:** lexical detector gated by supersession cues and identifier overlap ratio (`src/ledger/supersede.ts`); losing facts remain in the ledger.
+- **Pre-compaction memory barrier:** waits for in-flight observers, drains unobserved chunks past the exact snap midpoint `tailTokens + floor(chunkTokens / 2)` (`allowDuringBarrier`, `stopAtTailTokens`), runs a due consolidation (retried once if it fails while compaction waits; background failures do not retry), honors `event.signal` cancellation, and fast-paths `event.reason === "overflow"` by skipping blocking waits, drains, and consolidation.
+- **Flush-ack gate & bounded tail:** compaction snaps to `om.observations.recorded` or `om.observations.gap` boundaries within `max(tailTokens * 2, floor(compactAtContextTokens * 0.4))` (never expanding the tail during overflow); any fallback/overflow eviction of unobserved history emits a synthetic `⚠ UNOBSERVED WINDOW` marker.
+- **Trust-weighted packing:** `KIND_W × PROV_W × staleness × 0.85^supersessions ÷ sqrt(max(20, tokens))` (`src/ledger/trust.ts`), with multi-member belief units scored against total unit tokens so detailed user decisions outrank short low-trust noise.
+- **Corrections, never deletions:** deterministic bilingual EN/ID lexical detector gated by supersession cues and identifier overlap ratio (`src/ledger/supersede.ts`); losing facts remain in the ledger.
 - **Negative & procedural memory:** `DEATHS.md` tracks `rejected: <approach> because <reason> (verify: …)` (vanished verify targets downgrade to `possibly-revived`, marked `re-verify before retrying`); consolidator files `strat`/`strat:` observations into `strats/<slug>.md`.
 - **Context bridging & noise control:** observers receive the 8 latest observations plus `STATE.md` `## Goal`/`## Constraints`, accept optional `sourceEntryId`, and skip trivial acknowledgements and routine `TaskUpdate`/`TaskList` bookkeeping.
 - **Anergy (stale-memory detection):** checks topic `asserts:` paths against the live repo (with a cached depth-1/depth-2 sub-repo scan, max 500 dirs, when `projectCwd` is a parent directory); stale unmentioned topics demote to one-line stubs.
-- **Crash-isolated staged consolidation:** writes into a hardlink generation copy and promotes via a single atomic `rename()`; crashes leave live memory untouched and the batch un-tombstoned.
+- **Crash-isolated staged consolidation:** inlines `STATE.md` and `DEATHS.md` (alongside `INDEX.md`, `strats/`, and `JOURNEY.md`), writes into a hardlink generation copy, verifies at least one durable file changed via pre/post SHA-256 snapshot before promoting via a single atomic `rename()` and tombstoning (safe for both staged and in-place fallback); crashes or zero-write exits leave live memory untouched and the batch un-tombstoned.
 - **Circuit breaker:** 3 consecutive worker failures pause the pipeline (shown in footer & `/om:status`); any success or manual `/om:consolidate`, `/om:observer`, or `/om off` → `/om on` resets it.
-- **Transport & seeding hardening:** NUL-stripped argv; `-p` kickoff prompts piped via `stdin` to avoid Linux's 128 KiB `MAX_ARG_STRLEN` `E2BIG` on 30k+ token chunks; `resolveProviderExtensionPaths()` auto-discovers extension-registered providers from `settings.json` and `~/.pi/agent/extensions/` and passes them via `-e` (with `--no-extensions`); fork-seeding passes `dereference: true` so child sessions copy a real directory instead of a parent `.g<N>` symlink; consolidator tools are sandboxed to `.memory/`; generation-gated commits survive reloads and `/tree`.
+- **Transport, timeout & `/tree` hardening:** NUL-stripped argv; `-p` kickoff prompts piped via `stdin` to avoid Linux's 128 KiB `MAX_ARG_STRLEN` `E2BIG` on 30k+ token chunks; `workerTimeoutMs` watchdog (default 240s, `0` disables) with `SIGTERM` -> `SIGKILL` escalation; `resolveProviderExtensionPaths()` auto-discovers extension-registered providers from `settings.json` and `~/.pi/agent/extensions/` and passes them via `-e` (with `--no-extensions`); fork-seeding passes `dereference: true` so child sessions copy a real directory instead of a parent `.g<N>` symlink; consolidator tools are sandboxed to `.memory/`; `session_tree` and generation-gated commits isolate branch switches and reloads.
 - **Secret redaction & accounting:** `src/redact.ts` redacts known key/token/password patterns on observation content and outgoing worker prompts; worker spend is summed monotonically across branches.
 - **Off by default:** nothing runs until `/om on`; `passive: true` disables all triggering.
 
@@ -111,6 +111,7 @@ Configured under `observational-memory` in `~/.pi/agent/settings.json`, optional
   "observerConcurrency": 4,
   "serialWorkers": true,
   "resumeAfterMidRunCompaction": true,
+  "workerTimeoutMs": 240000,
   "passive": false,
   "debugLog": false
 }
@@ -127,14 +128,14 @@ Optional worker model override (otherwise unset `models.*` falls back to built-i
 
 - **Code defaults (`src/config.ts`):** differ from the seeded block only in `chunkTokens` `10_000`, `poolTargetTokens` `10_000`, `consolidateAtPoolTokens` `15_000`, `compactAtContextTokens` `64_000`, `tailTokens` `20_000`.
 - `serialWorkers` is forced to `true` in `normalizeSettingsConfig`; `observerConcurrency` is retained only for compatibility.
-- Memory barrier, staged consolidation, retry-once-on-barrier-failure, and circuit-breaker recovery are fixed pipeline behavior. Workers deliberately have **no timeout**.
+- Memory barrier, staged consolidation, write-verified tombstoning, retry-once-on-barrier-failure, and circuit-breaker recovery are fixed pipeline behavior. `workerTimeoutMs` defaults to `240_000` ms (4 min; set `0` to disable), sending `SIGTERM` followed by `SIGKILL` escalation.
 - `passive: true` (or `PI_OM_PASSIVE=true`) suppresses all triggering.
 
 ## Development
 
 ```bash
 npm install
-npm test              # vitest: 42 test files, 448 tests
+npm test              # vitest: 44 test files, 479 tests
 npm run typecheck     # tsc --noEmit
 sh scripts/install.sh --test --no-register
 ```
@@ -147,7 +148,7 @@ sh scripts/install.sh --test --no-register
 - No attachment/image size or type gates (observations are secret-redacted, not attachment-filtered).
 - Memory is per-session (fork-seeded, not project-shared).
 - `.runs/` IPC files are garbage-collected only at session start, after 7 days.
-- The barrier has no timeout: a genuinely hung worker waits until Pi is restarted.
+- Worker watchdog defaults to `240_000` ms (`workerTimeoutMs: 0` restores unbounded waits unless cancelled via `event.signal`).
 - Staging uses one hardlink copy per consolidation (falls back to byte copy, then in-place if `link()` is unsupported).
 
 ## License

@@ -286,7 +286,7 @@ export class Runtime {
 		const roots: StagingRoots = this.memoryRoot
 			? beginStagingRoots(this.memoryRoot)
 			: { live: "", work: "", staged: false };
-		this.staging = roots.staged ? roots : undefined;
+		this.staging = this.memoryRoot ? roots : undefined;
 		return roots;
 	}
 

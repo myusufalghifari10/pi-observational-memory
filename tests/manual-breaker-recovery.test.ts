@@ -86,9 +86,13 @@ let cwd: string;
 beforeEach(() => {
 	cwd = mkdtempSync(join(tmpdir(), "om-manual-recovery-"));
 	h.spawnWorker.mockReset();
-	// Clean exit for both roles: the observer writes its (empty) result file, the consolidator
-	// writes nothing and just exits 0 — exactly the shape each role's completion path expects.
+	// Clean exit for both roles: the observer writes its (empty) result file, and the consolidator
+	// writes a durable file to satisfy the P0.2 write-verification gate.
 	h.spawnWorker.mockImplementation(async (opts: SpawnOpts) => {
+		if (opts.env.OM_WORKER === "consolidator") {
+			writeFileSync(join(opts.cwd, "STATE.md"), "## Goal\nUpdated by mock consolidator\n");
+			return { code: 0, signal: null, stderr: "" };
+		}
 		const resultPath = opts.env.OM_RESULT_PATH;
 		if (resultPath) {
 			mkdirSync(dirname(resultPath), { recursive: true });

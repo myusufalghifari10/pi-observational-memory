@@ -4,9 +4,11 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
+	RELEVANCE_LENGTH_FLOOR,
 	RELEVANT_TOP_K,
 	renderSummaryV2,
 	relevanceScore,
+	scoreLine,
 	type LineMeta,
 	type Observation,
 	type ScoredLine,
@@ -53,18 +55,45 @@ function section(block: string, heading: string): string | undefined {
 }
 
 describe("P2.5 §2.6 relevanceScore — shared-identifier scoring (same tokenizer as §2.2)", () => {
-	it("counts shared identifiers with camelCase/snake_case splitting", () => {
-		// authHandler → auth + handler; auth_handler → auth + handler ⇒ shared = 2.
-		expect(relevanceScore("Implement src/authHandler login flow", "the auth_handler function")).toBe(2);
+	it("counts shared identifiers with camelCase/snake_case splitting (length-normalized)", () => {
+		// authHandler -> auth + handler; auth_handler -> auth + handler => shared = 2, floor = 8.
+		expect(RELEVANCE_LENGTH_FLOOR).toBe(8);
+		expect(relevanceScore("Implement src/authHandler login flow", "the auth_handler function")).toBeCloseTo(
+			2 / Math.sqrt(RELEVANCE_LENGTH_FLOOR),
+			6,
+		);
 	});
 
-	it("counts path segments (src/auth.ts → src + auth; ts drops below length 3)", () => {
-		expect(relevanceScore("touch src/auth.ts now", "auth lives in src")).toBe(2);
+	it("counts path segments (src/auth.ts -> src + auth; ts drops below length 3)", () => {
+		expect(relevanceScore("touch src/auth.ts now", "auth lives in src")).toBeCloseTo(
+			2 / Math.sqrt(RELEVANCE_LENGTH_FLOOR),
+			6,
+		);
 	});
 
 	it("drops stop-words and short tokens — glue prose scores 0", () => {
 		expect(relevanceScore("the a of", "is it the")).toBe(0);
 		expect(relevanceScore("", "anything at all")).toBe(0);
+	});
+
+	it("P1.2 regression: Indonesian query ranks Auth JWT middleware above unrelated deploy notes with ID stop words", () => {
+		const query = "tolong cek kenapa yang untuk auth tidak bisa jalan";
+		const authScore = relevanceScore(query, "Auth JWT middleware validation");
+		const deployScore = relevanceScore(query, "deploy pipeline yang untuk tidak bisa rilis staging");
+		expect(authScore).toBeGreaterThan(0);
+		expect(deployScore).toBe(0);
+		expect(authScore).toBeGreaterThan(deployScore);
+	});
+
+	it("P1.2 regression: 10-token excerpt matching 2 exact tokens outscores 2-token fragment matching 1 token", () => {
+		const query = "alpha beta";
+		const excerpt10 = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+		const fragment2 = "alpha gamma";
+		const score10 = relevanceScore(query, excerpt10);
+		const score2 = relevanceScore(query, fragment2);
+		expect(score10).toBeCloseTo(2 / Math.sqrt(10), 6);
+		expect(score2).toBeCloseTo(1 / Math.sqrt(RELEVANCE_LENGTH_FLOOR), 6);
+		expect(score10).toBeGreaterThan(score2);
 	});
 });
 
@@ -394,6 +423,38 @@ describe("P3a Fix A / Fix B — exclude-then-cap and belief-group teasers (§2.6
 		expect(summary.split(loserLine)).toHaveLength(2);
 		expect(summary.split(winnerLine)).toHaveLength(2);
 		expect(section(summary, "## Relevant memory")).toBeUndefined();
+	});
+
+	it("P1.1 regression: multi-member BeliefUnit scores against total unit tokens", () => {
+		const loser = observation(at(1), {
+			content: "old caching strategy",
+			tokenCount: 40,
+			kind: "assertion",
+			sourceEntryId: "e1",
+		});
+		const winner = observation(at(2), {
+			content: "new caching strategy",
+			tokenCount: 24,
+			kind: "decision",
+			sourceEntryId: "e2",
+		});
+		const winnerMeta = zebraMeta({ kind: "decision", provenance: "user-asserted", tokenCount: 24 });
+		const loserMeta = zebraMeta({ kind: "assertion", provenance: "model-distilled", tokenCount: 40 });
+		const observationMeta = new Map<string, LineMeta>([
+			[loser.timestamp, loserMeta],
+			[winner.timestamp, winnerMeta],
+		]);
+		const { packExplain } = renderSummaryV2({
+			observations: [loser, winner],
+			supersessions: new Map([[loser.timestamp, winner.timestamp]]),
+			observationMeta,
+			budget: 100,
+		});
+		const expectedScore = scoreLine({ ...winnerMeta, tokenCount: 64 });
+		expect(packExplain.lines).toHaveLength(2);
+		for (const entry of packExplain.lines) {
+			expect(entry.score).toBeCloseTo(expectedScore, 10);
+		}
 	});
 });
 

@@ -136,6 +136,54 @@ process.stdin.on("end", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("kills a hanging worker after timeoutMs with non-zero exit and timeout stderr", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "om-timeout-"));
+		try {
+			const stubPath = join(dir, "hang-stub.cjs");
+			writeFileSync(stubPath, `setInterval(() => {}, 10_000);\n`, "utf-8");
+			const start = Date.now();
+			const exit = await spawnWorker({
+				argv: [process.execPath, stubPath],
+				cwd: dir,
+				env: process.env,
+				timeoutMs: 120,
+			});
+			const elapsed = Date.now() - start;
+			expect(elapsed).toBeLessThan(3000);
+			expect(exit.code).not.toBe(0);
+			expect(exit.stderr).toContain("worker timed out after 120ms");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("escalates to SIGKILL when a timed-out worker ignores SIGTERM", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "om-sigkill-"));
+		try {
+			const stubPath = join(dir, "ignore-sigterm.cjs");
+			writeFileSync(
+				stubPath,
+				`process.on("SIGTERM", () => {});\nsetInterval(() => {}, 10_000);\n`,
+				"utf-8",
+			);
+			const start = Date.now();
+			const exit = await spawnWorker({
+				argv: [process.execPath, stubPath],
+				cwd: dir,
+				env: process.env,
+				timeoutMs: 100,
+				killGraceMs: 100,
+			});
+			const elapsed = Date.now() - start;
+			expect(elapsed).toBeLessThan(2000);
+			expect(exit.signal).toBe("SIGKILL");
+			expect(exit.code).not.toBe(0);
+			expect(exit.stderr).toContain("worker timed out after 100ms");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("observer result IPC round-trip", () => {

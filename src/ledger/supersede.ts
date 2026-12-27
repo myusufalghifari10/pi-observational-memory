@@ -32,10 +32,15 @@ const STOP_WORDS = new Set([
 	// so these carry no discriminative signal for overlap (plan §2.2 — stop-word list).
 	"user", "users", "same", "via", "does", "done", "every", "where", "those", "while",
 	"assistant", "reported", "launched", "findings", "settled", "concluded", "details",
+	// Indonesian glue stop words.
+	"yang", "untuk", "dengan", "dari", "tidak", "bisa", "akan", "sudah", "belum", "ini",
+	"itu", "atau", "pada", "juga", "harus", "karena", "jadi", "ada", "tapi", "pakai",
+	"buat", "masih", "bukan", "semua", "lagi", "baru", "saja", "kalau", "jika", "saat",
+	"agar", "biar", "lebih", "sangat", "hanya", "dalam", "oleh", "tetap",
 ]);
 
 export const SUPERSESSION_CUE_RE =
-	/\b(?:switching from|switched from|switched to|replacing|replaced|replaces|instead of|changed from|changed to|no longer|superseded|supersedes|reverted|corrected|rather than|over)\b/i;
+	/\b(?:switching from|switched from|switched to|replacing|replaced|replaces|instead of|changed from|changed to|no longer|superseded|supersedes|reverted|corrected|rather than|ganti ke|diganti|ubah ke|diubah ke|bukan lagi|pindah dari|pindah ke|batal|revisi)\b/i;
 
 export function hasSupersessionSignal(
 	newerContent: string,

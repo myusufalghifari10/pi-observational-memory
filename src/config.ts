@@ -56,6 +56,8 @@ export interface Config {
 	passive: boolean;
 	/** Emit the NDJSON debug log. */
 	debugLog: boolean;
+	/** Watchdog timeout in ms for worker subprocesses (0 disables timeout). */
+	workerTimeoutMs: number;
 }
 
 export const DEFAULTS: Config = {
@@ -77,6 +79,7 @@ export const DEFAULTS: Config = {
 	},
 	passive: false,
 	debugLog: false,
+	workerTimeoutMs: 240_000,
 };
 
 const THINKING_LEVEL_VALUES: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
@@ -123,13 +126,15 @@ export function normalizeSettingsConfig(value: Record<string, unknown>, base: Co
 		"renderBudgetTokens",
 		"relevantTopK",
 		"observerConcurrency",
+		"workerTimeoutMs",
 	] as const;
 	for (const key of numberKeys) {
 		const normalizedValue = positiveIntegerOrUndefined(value[key]);
 		if (normalizedValue !== undefined) normalized[key] = normalizedValue;
 	}
-	// chunkOverlapTokens may legitimately be 0.
+	// chunkOverlapTokens and workerTimeoutMs may legitimately be 0.
 	if (value.chunkOverlapTokens === 0) normalized.chunkOverlapTokens = 0;
+	if (value.workerTimeoutMs === 0) normalized.workerTimeoutMs = 0;
 	if (typeof value.resumeAfterMidRunCompaction === "boolean")
 		normalized.resumeAfterMidRunCompaction = value.resumeAfterMidRunCompaction;
 	// The pipeline is ALWAYS sequential: a boolean legacy value is accepted as valid input but

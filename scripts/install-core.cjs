@@ -145,6 +145,7 @@ if (register) {
 		// effective value so a fresh settings block does not claim a mode that no longer exists.
 		serialWorkers: true,
 		resumeAfterMidRunCompaction: true,
+		workerTimeoutMs: 240000,
 		passive: false,
 		debugLog: false,
 	};

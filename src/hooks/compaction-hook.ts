@@ -17,11 +17,14 @@ import {
 	foldLedger,
 	isSourceEntry,
 	isValidCutPoint,
+	latestAckedCoverageIndex,
+	latestAckedCoverageMarkerId,
 	poolTokens,
 	rawTokensAfterIndex,
 	renderSummaryV2,
 	type Entry,
 	type FoldedLedger,
+	type Gap,
 	type LineMeta,
 	type ScoredLine,
 	type StateDoc,
@@ -52,6 +55,7 @@ export function snapCutoff(
 	branch: Entry[],
 	proposedFirstKeptId: string,
 	tailTokens: number,
+	maxTailTokens?: number,
 ): { firstKeptId: string; tail: number | undefined } {
 	const boundaries = ackedChunkBoundaryIndices(branch);
 	let bestId: string | undefined;
@@ -62,6 +66,7 @@ export function snapCutoff(
 		const firstKept = firstKeptAfterBoundary(branch, boundaryIndex);
 		if (!firstKept) continue;
 		const tail = rawTokensAfterIndex(branch, boundaryIndex);
+		if (maxTailTokens !== undefined && tail > maxTailTokens) continue;
 		const delta = Math.abs(tail - tailTokens);
 		if (delta < bestDelta) {
 			bestDelta = delta;
@@ -73,8 +78,67 @@ export function snapCutoff(
 	return bestId ? { firstKeptId: bestId, tail: bestTail } : { firstKeptId: proposedFirstKeptId, tail: undefined };
 }
 
-export function snapFirstKeptEntryId(branch: Entry[], proposedFirstKeptId: string, tailTokens: number): string {
-	return snapCutoff(branch, proposedFirstKeptId, tailTokens).firstKeptId;
+export function snapFirstKeptEntryId(
+	branch: Entry[],
+	proposedFirstKeptId: string,
+	tailTokens: number,
+	maxTailTokens?: number,
+): string {
+	return snapCutoff(branch, proposedFirstKeptId, tailTokens, maxTailTokens).firstKeptId;
+}
+
+/**
+ * When fallback or overflow eviction skips unobserved source entries strictly before
+ * `snappedFirstKeptId`, synthesize a give-up Gap so `renderSummaryV2` emits an
+ * `UNOBSERVED WINDOW` marker instead of silently dropping history.
+ */
+export function buildFallbackUnobservedGap(branch: Entry[], snappedFirstKeptId: string): Gap | undefined {
+	const cutoffIdx = entryIndexForId(branch, snappedFirstKeptId);
+	if (cutoffIdx <= 0) return undefined;
+	const ackedIdx = latestAckedCoverageIndex(branch);
+	const ackedId = latestAckedCoverageMarkerId(branch);
+	let lastUnobservedId: string | undefined;
+	for (let i = Math.max(0, ackedIdx + 1); i < cutoffIdx; i++) {
+		const entry = branch[i];
+		if (entry && isSourceEntry(entry)) lastUnobservedId = entry.id;
+	}
+	if (!lastUnobservedId) return undefined;
+	return {
+		...(ackedId !== undefined ? { afterEntryId: ackedId } : {}),
+		coversUpToId: lastUnobservedId,
+		attempts: 2,
+		lastError: "unobserved history evicted before cutoff",
+	};
+}
+
+function isAborted(signal: AbortSignal | undefined): boolean {
+	return Boolean(signal?.aborted);
+}
+
+function raceWithAbort(promise: Promise<void>, signal: AbortSignal | undefined): Promise<boolean> {
+	if (!signal) return promise.then(() => false);
+	if (signal.aborted) return Promise.resolve(true);
+	return new Promise<boolean>((resolvePromise) => {
+		const onAbort = () => resolvePromise(true);
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			() => {
+				signal.removeEventListener("abort", onAbort);
+				resolvePromise(false);
+			},
+			() => {
+				signal.removeEventListener("abort", onAbort);
+				resolvePromise(false);
+			},
+		);
+	});
+}
+
+function abortActiveWorkers(runtime: Runtime): void {
+	for (const { controller } of runtime.observersInFlight.values()) {
+		controller.abort();
+	}
+	runtime.consolidatorController?.abort();
 }
 
 /**
@@ -202,10 +266,15 @@ function extractStateSection(stateBody: string, heading: string): string | undef
 }
 
 /**
- * §2.6 compaction query: combines up to the last 3 non-`om.*` user/custom messages with
- * `## Next` and `## Open loops` from `STATE.md`, bounded to `QUERY_MAX_CHARS`.
+ * §2.6 compaction query: segment-budgeted combination of optional `customInstructions`,
+ * up to the last 3 non-`om.*` user/custom messages, `## Next`, and `## Open loops` from
+ * `STATE.md`, capped to `QUERY_MAX_CHARS`.
  */
-export function buildCompactionQuery(branch: Entry[], state?: StateDoc): string | undefined {
+export function buildCompactionQuery(
+	branch: Entry[],
+	state?: StateDoc,
+	customInstructions?: string,
+): string | undefined {
 	const recentMessages: string[] = [];
 	for (let i = branch.length - 1; i >= 0 && recentMessages.length < 3; i--) {
 		const entry = branch[i];
@@ -225,15 +294,26 @@ export function buildCompactionQuery(branch: Entry[], state?: StateDoc): string 
 	}
 
 	const parts: string[] = [];
-	if (recentMessages.length > 0) parts.push(recentMessages[0]);
+	const trimmedCustom = customInstructions?.trim() ?? "";
+	const hasCustom = trimmedCustom.length > 0;
+	if (hasCustom) parts.push(trimmedCustom.slice(0, 300));
+	if (recentMessages.length > 0) parts.push(recentMessages[0].slice(0, hasCustom ? 800 : 900));
 	if (state?.body) {
 		const next = extractStateSection(state.body, "## Next");
-		if (next) parts.push(next);
+		if (next) parts.push(next.slice(0, 450));
 		const openLoops = extractOpenLoops(state.body);
-		if (openLoops) parts.push(openLoops);
+		if (openLoops) parts.push(openLoops.slice(0, 350));
 	}
+
+	let used = parts.join("\n").length;
 	for (const older of recentMessages.slice(1)) {
-		parts.push(older);
+		const sep = parts.length > 0 ? 1 : 0;
+		const remaining = QUERY_MAX_CHARS - used - sep;
+		if (remaining <= 0) break;
+		const chunk = older.slice(0, remaining);
+		if (!chunk) break;
+		parts.push(chunk);
+		used += sep + chunk.length;
 	}
 
 	const joined = parts.join("\n").trim();
@@ -337,6 +417,13 @@ export function registerCompactionHook(pi: ExtensionAPI, runtime: Runtime): void
 	pi.on("session_before_compact", async (event: any, ctx: any) => {
 		if (!runtime.enabled || runtime.config.passive) return undefined;
 
+		const signal: AbortSignal | undefined = event.signal;
+		const isOverflow = event.reason === "overflow";
+		if (isAborted(signal)) {
+			abortActiveWorkers(runtime);
+			return { cancel: true };
+		}
+
 		const hasUI = ctx.hasUI;
 		if (runtime.compactHookInFlight) {
 			if (hasUI) ctx.ui.notify("om: another compaction is already in progress; cancelling duplicate", "warning");
@@ -348,26 +435,40 @@ export function registerCompactionHook(pi: ExtensionAPI, runtime: Runtime): void
 		// consolidator runs, then the render. Observer dispatch yields for its whole duration.
 		runtime.compactionBarrier = true;
 		const barrierAt = Date.now();
+		const onAbort = () => abortActiveWorkers(runtime);
+		signal?.addEventListener("abort", onAbort, { once: true });
 		try {
 			runtime.ensureConfig(ctx.cwd);
 			const tailTokens = runtime.config.tailTokens;
+			const maxTailTokens = Math.max(tailTokens * 2, Math.floor(runtime.config.compactAtContextTokens * 0.4));
 			const { firstKeptEntryId, tokensBefore } = event.preparation;
+
+			const computeSnap = (currentBranch: Entry[]): { firstKeptId: string; tail: number | undefined } => {
+				const snappedResult = snapCutoff(currentBranch, firstKeptEntryId, tailTokens, maxTailTokens);
+				if (isOverflow && snappedResult.tail !== undefined) {
+					const proposedIdx = entryIndexForId(currentBranch, firstKeptEntryId);
+					const proposedTail = proposedIdx >= 0 ? rawTokensAfterIndex(currentBranch, proposedIdx - 1) : undefined;
+					if (snappedResult.tail > maxTailTokens || (proposedTail !== undefined && snappedResult.tail > proposedTail)) {
+						return { firstKeptId: firstKeptEntryId, tail: undefined };
+					}
+				}
+				return snappedResult;
+			};
 
 			// Compute the snap from the CURRENT (pre-wait) branch. The snap only reads committed
 			// chunk boundaries (fixed at hook entry), so this is safe to do before any wait and lets
 			// us decide whether the wait is needed at all.
 			let branch = (ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? (event.branchEntries as Entry[]);
-			let snap = snapCutoff(branch, firstKeptEntryId, tailTokens);
+			let snap = computeSnap(branch);
 
-			// R5 fast path: skip the wait when no in-flight observer can affect this compaction
-			// (its chunk lands in the verbatim tail and the snap is stable) — but NEVER while a
-			// consolidation is in flight: its staged generation has not been promoted yet, so the
-			// durable files this render reads are still mid-update. Otherwise wait for the workers to
-			// settle, then re-read the branch and recompute the snap so just-committed
-			// `om.observations.recorded` entries are folded (pi's `event.branchEntries` is stale).
+			// R5 fast path: skip the wait on overflow recovery, or when no in-flight observer can
+			// affect this compaction (its chunk lands in the verbatim tail and the snap is stable) —
+			// but NEVER while a consolidation is in flight (unless overflow): its staged generation
+			// has not been promoted yet, so the durable files this render reads are still mid-update.
 			const skip =
-				!runtime.consolidatorInFlight &&
-				canSkipObserverWait(branch, snap.firstKeptId, snap.tail, tailTokens, runtime.observersInFlight.values());
+				isOverflow ||
+				(!runtime.consolidatorInFlight &&
+					canSkipObserverWait(branch, snap.firstKeptId, snap.tail, tailTokens, runtime.observersInFlight.values()));
 			runtime.lastCompactionObserverWait = skip ? "skipped" : "waited";
 			if (!skip) {
 				if (hasUI) {
@@ -378,29 +479,40 @@ export function registerCompactionHook(pi: ExtensionAPI, runtime: Runtime): void
 						"info",
 					);
 				}
-				await runtime.whenWorkersIdle();
+				if (await raceWithAbort(runtime.whenWorkersIdle(), signal)) return { cancel: true };
 				branch = (ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? (event.branchEntries as Entry[]);
-				snap = snapCutoff(branch, firstKeptEntryId, tailTokens);
+				snap = computeSnap(branch);
 			}
 
 			// Drain full unobserved chunks before the tailTokens region prior to consolidation/snap.
+			// Use the exact midpoint stop threshold so barrier drains never produce a boundary that
+			// snapCutoff would immediately discard. Skipped on overflow recovery.
 			const remainingUnobserved = (): number => {
 				const wmId = effectiveWatermarkId(runtime, branch);
 				return rawTokensAfterIndex(branch, entryIndexForId(branch, wmId));
 			};
-			const drainThreshold = Math.max(tailTokens, runtime.config.chunkTokens);
-			while (!runtime.pipelinePaused && (runtime.failedSlices.length > 0 || remainingUnobserved() >= drainThreshold)) {
-				evaluateObserverTriggers(pi, runtime, ctx, { allowDuringBarrier: true, stopAtTailTokens: tailTokens });
-				if (runtime.observersInFlight.size === 0) break;
-				await runtime.whenObserversIdle();
-				branch = (ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? (event.branchEntries as Entry[]);
-				snap = snapCutoff(branch, firstKeptEntryId, tailTokens);
+			const drainStopTokens = tailTokens + Math.floor(runtime.config.chunkTokens / 2);
+			if (!isOverflow) {
+				while (
+					!runtime.pipelinePaused &&
+					(runtime.failedSlices.length > 0 || remainingUnobserved() > drainStopTokens)
+				) {
+					if (isAborted(signal)) return { cancel: true };
+					evaluateObserverTriggers(pi, runtime, ctx, {
+						allowDuringBarrier: true,
+						stopAtTailTokens: drainStopTokens,
+					});
+					if (runtime.observersInFlight.size === 0) break;
+					if (await raceWithAbort(runtime.whenObserversIdle(), signal)) return { cancel: true };
+					branch = (ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? (event.branchEntries as Entry[]);
+					snap = computeSnap(branch);
+				}
 			}
 
 			// S2: the barrier DRIVES the consolidator — waiting alone would deadlock, because the
 			// dispatcher runs on turn_end/agent_start and pi is blocked in this hook until it returns.
 			// The pool clock alone decides whether one is due (a manual /om:compact still gets settled
-			// observers, just without forcing a consolidation).
+			// observers, just without forcing a consolidation). Skipped on overflow recovery.
 			const observerWaitMs = Date.now() - barrierAt;
 			let consolidationMs: number | undefined;
 			const poolIsDue = (): boolean =>
@@ -409,14 +521,14 @@ export function registerCompactionHook(pi: ExtensionAPI, runtime: Runtime): void
 			// snap + projection render the post-consolidation state.
 			const resnap = (): void => {
 				branch = (ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? (event.branchEntries as Entry[]);
-				snap = snapCutoff(branch, firstKeptEntryId, tailTokens);
+				snap = computeSnap(branch);
 			};
-			if (poolIsDue()) {
+			if (!isOverflow && poolIsDue()) {
 				const consolidationAt = Date.now();
 				// `allowDuringBarrier`: this hook IS the barrier and owns the ordering; background pumps
 				// (which honour the barrier) must never start a second staged run in the await gap below.
 				evaluateConsolidatorTrigger(pi, runtime, ctx, { allowDuringBarrier: true });
-				await runtime.whenConsolidatorIdle();
+				if (await raceWithAbort(runtime.whenConsolidatorIdle(), signal)) return { cancel: true };
 				resnap();
 
 				// #11 (owner decision): a consolidation that FAILED while this barrier was pending earns
@@ -427,14 +539,16 @@ export function registerCompactionHook(pi: ExtensionAPI, runtime: Runtime): void
 				// pipeline is paused, because the trigger would no-op and the notice would lie
 				// (manual recovery lives in /om:consolidate and /om:observer).
 				if (!runtime.pipelinePaused && runtime.lastConsolidation?.ok === false && poolIsDue()) {
+					if (isAborted(signal)) return { cancel: true };
 					if (hasUI) ctx.ui.notify("om: consolidation failed — retrying once before folding…", "warning");
 					runtime.lastConsolidation = undefined; // the retry's own outcome is what the reads below see
 					evaluateConsolidatorTrigger(pi, runtime, ctx, { allowDuringBarrier: true });
-					await runtime.whenConsolidatorIdle();
+					if (await raceWithAbort(runtime.whenConsolidatorIdle(), signal)) return { cancel: true };
 					resnap();
 				}
 				consolidationMs = Date.now() - consolidationAt;
 			}
+			if (isAborted(signal)) return { cancel: true };
 			runtime.lastBarrier = {
 				at: barrierAt,
 				observerWaitMs,
@@ -478,8 +592,15 @@ export function registerCompactionHook(pi: ExtensionAPI, runtime: Runtime): void
 			// cutoff degrades the loser to a plain line instead of stranding it (L4-safe).
 			// P2.5: §2.6 relevance — query + candidates captured here (render stays pure).
 			const folded = foldLedger(branch);
+			const fallbackGap = buildFallbackUnobservedGap(branch, snapped);
+			const gaps =
+				fallbackGap && !folded.gaps.some((g) => g.coversUpToId === fallbackGap.coversUpToId && g.attempts >= 2)
+					? [...folded.gaps, fallbackGap]
+					: folded.gaps;
 			const observationMeta = buildPackMeta(branch, folded);
-			const query = buildCompactionQuery(branch, state);
+			const customInstructions =
+				typeof event.customInstructions === "string" ? event.customInstructions : undefined;
+			const query = buildCompactionQuery(branch, state, customInstructions);
 			const candidates = buildRelevantCandidates(state, topics, runtime.memoryRoot || undefined, anergy);
 			const { summary, packExplain } = renderSummaryV2({
 				state,
@@ -492,7 +613,7 @@ export function registerCompactionHook(pi: ExtensionAPI, runtime: Runtime): void
 				// P3.1: gap entries feed the [8] UNOBSERVED WINDOW markers (attempts:2)
 				// and stay silent for attempts:0 (§2.4). End-to-end wiring — without this
 				// line the markers are unreachable from the production render path.
-				gaps: folded.gaps,
+				gaps,
 				observationMeta,
 				budget: runtime.config.renderBudgetTokens,
 				topK: runtime.config.relevantTopK,
@@ -524,11 +645,12 @@ export function registerCompactionHook(pi: ExtensionAPI, runtime: Runtime): void
 				},
 			};
 		} finally {
+			signal?.removeEventListener("abort", onAbort);
 			runtime.compactionBarrier = false;
 			runtime.compactHookInFlight = false;
 			// S2 (audit N5): observers yielded for the whole barrier. Re-drive the queue now that it is
 			// closed instead of leaving the backlog to wait for the next turn_end/agent_start.
-			pumpWorkerQueue(pi, runtime, ctx);
+			if (!isAborted(signal)) pumpWorkerQueue(pi, runtime, ctx);
 		}
 	});
 }

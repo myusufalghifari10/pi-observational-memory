@@ -236,6 +236,9 @@ export function spawnWorker(opts: {
 	cwd: string;
 	env: NodeJS.ProcessEnv;
 	signal?: AbortSignal;
+	timeoutMs?: number;
+	/** Delay between SIGTERM and SIGKILL escalation (defaults to 3000ms). */
+	killGraceMs?: number;
 }): Promise<WorkerExit> {
 	const [command, ...rawRest] = opts.argv;
 	const rest = [...rawRest];
@@ -270,21 +273,74 @@ export function spawnWorker(opts: {
 			proc.stdin.end(stdinPrompt, "utf8");
 		}
 		let stderr = "";
+		let timedOut = false;
+		let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+		let killTimer: ReturnType<typeof setTimeout> | undefined;
+		let settled = false;
+
+		const kill = () => {
+			try {
+				proc.kill("SIGTERM");
+			} catch {
+				// Process may already have exited.
+			}
+			if (killTimer === undefined) {
+				killTimer = setTimeout(() => {
+					if (!settled && proc.exitCode === null && proc.signalCode === null) {
+						try {
+							proc.kill("SIGKILL");
+						} catch {
+							// Process may already have exited.
+						}
+					}
+				}, opts.killGraceMs ?? 3000);
+				killTimer.unref?.();
+			}
+		};
+
+		const cleanup = () => {
+			if (timeoutTimer !== undefined) {
+				clearTimeout(timeoutTimer);
+				timeoutTimer = undefined;
+			}
+			if (killTimer !== undefined) {
+				clearTimeout(killTimer);
+				killTimer = undefined;
+			}
+			if (opts.signal) {
+				opts.signal.removeEventListener("abort", kill);
+			}
+		};
+
+		const finish = (code: number | null, signal: NodeJS.Signals | null, errText?: string) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			let outStderr = stderr || errText || "";
+			let outCode = code;
+			if (timedOut) {
+				const msg = `worker timed out after ${opts.timeoutMs}ms`;
+				outStderr = outStderr ? `${outStderr.trimEnd()}\n${msg}` : msg;
+				if (outCode === null || outCode === 0) outCode = 1;
+			}
+			resolvePromise({ code: outCode, signal, stderr: outStderr });
+		};
+
 		proc.stderr?.on("data", (d: Buffer) => {
 			stderr += d.toString();
 		});
-		proc.on("error", (err: Error) =>
-			resolvePromise({ code: 1, signal: null, stderr: stderr || err.message || "spawn error" }),
-		);
-		proc.on("close", (code, signal) => resolvePromise({ code, signal, stderr }));
+		proc.on("error", (err: Error) => finish(1, null, err.message || "spawn error"));
+		proc.on("close", (code, signal) => finish(code, signal));
+
+		if (opts.timeoutMs !== undefined && opts.timeoutMs > 0) {
+			timeoutTimer = setTimeout(() => {
+				timedOut = true;
+				kill();
+			}, opts.timeoutMs);
+			timeoutTimer.unref?.();
+		}
 
 		if (opts.signal) {
-			const kill = () => {
-				proc.kill("SIGTERM");
-				setTimeout(() => {
-					if (!proc.killed) proc.kill("SIGKILL");
-				}, 3000).unref?.();
-			};
 			if (opts.signal.aborted) kill();
 			else opts.signal.addEventListener("abort", kill, { once: true });
 		}

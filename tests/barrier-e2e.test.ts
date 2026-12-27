@@ -499,3 +499,183 @@ describe("S3 a failed consolidation is invisible and re-foldable", () => {
 		expect(runtime.staging).toBeUndefined();
 	});
 });
+
+describe("P0.3 barrier abort signal, overflow fast-path, and fallback gap", () => {
+	it("aborts wait promptly and returns { cancel: true } when event.signal fires", async () => {
+		const { memoryRoot, branch } = seed(cwd, 30);
+		const runtime = makeRuntime(cwd, memoryRoot);
+		const { handler } = makeHandler(runtime, branch);
+
+		const workerController = new AbortController();
+		let abortedWorker = false;
+		workerController.signal.addEventListener("abort", () => {
+			abortedWorker = true;
+		});
+		const neverResolves = new Promise<void>(() => {});
+		runtime.trackObserverTask(neverResolves);
+		runtime.observersInFlight.set("obs-hang", { controller: workerController, coversUpToId: "e1" });
+
+		const eventController = new AbortController();
+		const start = Date.now();
+		const pending = handler(
+			{ preparation: { firstKeptEntryId: "e3", tokensBefore: 1234 }, signal: eventController.signal },
+			makeCtx(cwd, branch),
+		);
+		setTimeout(() => eventController.abort(), 30);
+		const result = (await pending) as { cancel?: boolean };
+		const elapsed = Date.now() - start;
+
+		expect(result.cancel).toBe(true);
+		expect(abortedWorker).toBe(true);
+		expect(elapsed).toBeLessThan(500);
+		expect(runtime.compactionBarrier).toBe(false);
+		runtime.observersInFlight.delete("obs-hang");
+		runtime.observerTasks.clear();
+	});
+
+	it("on reason === 'overflow', skips worker wait, drain loop, and barrier consolidation, and emits UNOBSERVED WINDOW", async () => {
+		const memoryRoot = join(cwd, ".memory", "sess-overflow");
+		mkdirSync(memoryRoot, { recursive: true });
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(
+			join(cwd, ".pi", "settings.json"),
+			JSON.stringify({
+				"observational-memory": {
+					chunkTokens: 20,
+					tailTokens: 20,
+					consolidateAtPoolTokens: 10,
+					compactAtContextTokens: 100,
+				},
+			}),
+		);
+		const branch: TestEntry[] = [
+			rawMessage("e1", "a".repeat(80), { timestamp: "2026-05-02T10:00:00.000Z" }),
+			rawMessage("e2", "b".repeat(80), { timestamp: "2026-05-02T10:01:00.000Z" }),
+			rawMessage("e3", "c".repeat(80), { timestamp: "2026-05-02T10:02:00.000Z" }),
+		];
+		const runtime = makeRuntime(cwd, memoryRoot);
+		const { handler } = makeHandler(runtime, branch);
+
+		// Simulate a hanging observer in flight.
+		runtime.trackObserverTask(new Promise<void>(() => {}));
+		runtime.observersInFlight.set("obs-hang", { controller: new AbortController(), coversUpToId: "e1" });
+
+		const result = (await handler(
+			{ preparation: { firstKeptEntryId: "e3", tokensBefore: 60 }, reason: "overflow" },
+			makeCtx(cwd, branch),
+		)) as { compaction?: { summary?: string; firstKeptEntryId?: string } };
+
+		expect(h.spawnWorker).not.toHaveBeenCalled();
+		expect(runtime.lastCompactionObserverWait).toBe("skipped");
+		expect(result.compaction?.firstKeptEntryId).toBe("e3");
+		expect(result.compaction?.summary).toContain("UNOBSERVED WINDOW");
+		runtime.observersInFlight.delete("obs-hang");
+		runtime.observerTasks.clear();
+	});
+
+	it("on overflow, falls back to proposed cutoff if snapped boundary tail is larger than proposed tail", async () => {
+		const memoryRoot = join(cwd, ".memory", "sess-overflow-tail");
+		mkdirSync(memoryRoot, { recursive: true });
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(
+			join(cwd, ".pi", "settings.json"),
+			JSON.stringify({
+				"observational-memory": {
+					chunkTokens: 20,
+					tailTokens: 40,
+					consolidateAtPoolTokens: 10_000,
+					compactAtContextTokens: 200,
+				},
+			}),
+		);
+		const branch: TestEntry[] = [
+			rawMessage("e1", "a".repeat(80)),
+			observationsRecordedEntry("om-1", {
+				observations: [observation("2026-05-02T10:00:01", { content: "early", tokenCount: 5, sourceEntryId: "e1" })],
+				coversUpToId: "e1",
+			}),
+			rawMessage("e2", "b".repeat(80)),
+			rawMessage("e3", "c".repeat(80)),
+			rawMessage("e4", "d".repeat(80)),
+		];
+		const runtime = makeRuntime(cwd, memoryRoot);
+		const { handler } = makeHandler(runtime, branch);
+
+		const result = (await handler(
+			{ preparation: { firstKeptEntryId: "e4", tokensBefore: 80 }, reason: "overflow" },
+			makeCtx(cwd, branch),
+		)) as { compaction?: { firstKeptEntryId?: string; summary?: string } };
+
+		// Proposed tail (e4) = 20 tok; snapped boundary after e1 would keep e2+e3+e4 = 60 tok > 20.
+		expect(result.compaction?.firstKeptEntryId).toBe("e4");
+		expect(result.compaction?.summary).toContain("UNOBSERVED WINDOW");
+	});
+});
+
+describe("P0.4 exact midpoint drain threshold (tailTokens=45k, chunkTokens=30k)", () => {
+	function setupMidpointCase(remainingTokens: number) {
+		const memoryRoot = join(cwd, ".memory", `sess-mid-${remainingTokens}`);
+		mkdirSync(memoryRoot, { recursive: true });
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(
+			join(cwd, ".pi", "settings.json"),
+			JSON.stringify({
+				"observational-memory": {
+					chunkTokens: 30_000,
+					tailTokens: 45_000,
+					consolidateAtPoolTokens: 100_000,
+				},
+			}),
+		);
+		// custom_message uses exact Math.ceil(length / 4) with zero role-framing overhead.
+		const branch: TestEntry[] = [
+			{
+				type: "custom_message",
+				id: "e1",
+				parentId: null,
+				timestamp: "2026-05-02T10:00:00.000Z",
+				customType: "user_note",
+				content: "x".repeat(remainingTokens * 4),
+			} as TestEntry,
+		];
+		const runtime = makeRuntime(cwd, memoryRoot);
+		const { handler } = makeHandler(runtime, branch);
+		return { runtime, handler, branch };
+	}
+
+	it("triggers 0 barrier dispatches at rem=46k and rem=60k", async () => {
+		for (const rem of [46_000, 60_000]) {
+			h.spawnWorker.mockReset();
+			const { runtime, handler, branch } = setupMidpointCase(rem);
+			let barrierSpawns = 0;
+			h.spawnWorker.mockImplementation(async (opts: SpawnOpts) => {
+				if (opts.env.OM_MEMORY_DIR === runtime.memoryRoot && runtime.compactionBarrier) {
+					barrierSpawns += 1;
+				}
+				return { code: 0, signal: null, stderr: "" };
+			});
+			await handler({ preparation: { firstKeptEntryId: "e1", tokensBefore: rem } }, makeCtx(cwd, branch));
+			expect(barrierSpawns).toBe(0);
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		}
+	});
+
+	it("triggers 1 barrier dispatch at rem=65k", async () => {
+		const { runtime, handler, branch } = setupMidpointCase(65_000);
+		let barrierSpawns = 0;
+		h.spawnWorker.mockImplementation(async (opts: SpawnOpts) => {
+			if (runtime.compactionBarrier) barrierSpawns += 1;
+			const resultPath = opts.env.OM_RESULT_PATH!;
+			mkdirSync(dirname(resultPath), { recursive: true });
+			writeFileSync(
+				resultPath,
+				JSON.stringify({
+					observations: [{ timestamp: "2026-05-02 10:00", content: "drained midpoint", kind: "assertion" }],
+				}),
+			);
+			return { code: 0, signal: null, stderr: "" };
+		});
+		await handler({ preparation: { firstKeptEntryId: "e1", tokensBefore: 65_000 } }, makeCtx(cwd, branch));
+		expect(barrierSpawns).toBe(1);
+	});
+});

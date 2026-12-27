@@ -4,6 +4,7 @@ import { foldLedger } from "../src/ledger/index.js";
 import {
 	KIND_W,
 	PROV_W,
+	TRUST_TOKEN_FLOOR,
 	buildLineMeta,
 	packKnapsack,
 	scoreLine,
@@ -18,7 +19,7 @@ import {
 	textCustomMessage,
 } from "./fixtures/session.js";
 
-/** §2.2 formula reference: (KIND_W * PROV_W * max(0.2, 1 - age*0.15) * 0.85^ss) / max(1, tokens). */
+/** Trust formula reference: (KIND_W * PROV_W * max(0.2, 1 - age*0.15) * 0.85^ss) / sqrt(max(20, tokens)). */
 function meta(overrides: Partial<LineMeta> = {}): LineMeta {
 	return {
 		kind: "assertion",
@@ -49,7 +50,9 @@ describe("P2.1 scoreLine — §2.2 constants and formula (numeric)", () => {
 		});
 	});
 
-	it("applies each kind weight exactly (provenance 1.0, 10 tokens → weight/10)", () => {
+	it("applies each kind weight exactly (provenance 1.0, 10 tokens -> weight/sqrt(20))", () => {
+		const denom = Math.sqrt(Math.max(TRUST_TOKEN_FLOOR, 10));
+		expect(TRUST_TOKEN_FLOOR).toBe(20);
 		const expected: Record<string, number> = {
 			assertion: 1.0,
 			decision: 1.0,
@@ -62,37 +65,40 @@ describe("P2.1 scoreLine — §2.2 constants and formula (numeric)", () => {
 		};
 		for (const [kind, weight] of Object.entries(expected)) {
 			const score = scoreLine(meta({ kind: kind as LineMeta["kind"] }));
-			expect(score).toBeCloseTo(weight / 10, 10);
+			expect(score).toBeCloseTo(weight / denom, 10);
 		}
 	});
 
 	it("applies each provenance weight exactly (kind assertion, 10 tokens)", () => {
-		expect(scoreLine(meta({ provenance: "user-asserted" }))).toBeCloseTo(1.2 / 10, 10);
-		expect(scoreLine(meta({ provenance: "model-distilled" }))).toBeCloseTo(1.0 / 10, 10);
-		expect(scoreLine(meta({ provenance: "tool-derived" }))).toBeCloseTo(0.8 / 10, 10);
+		const denom = Math.sqrt(Math.max(TRUST_TOKEN_FLOOR, 10));
+		expect(scoreLine(meta({ provenance: "user-asserted" }))).toBeCloseTo(1.2 / denom, 10);
+		expect(scoreLine(meta({ provenance: "model-distilled" }))).toBeCloseTo(1.0 / denom, 10);
+		expect(scoreLine(meta({ provenance: "tool-derived" }))).toBeCloseTo(0.8 / denom, 10);
 	});
 
 	it("decays 0.15 per compaction and floors staleness at 0.2", () => {
-		// age 0 → 1.0; age 1 → 0.85; age 6 → 0.1 → floored to 0.2; age 10 → floor.
-		expect(scoreLine(meta({ ageCompactions: 0 }))).toBeCloseTo(1.0 / 10, 10);
-		expect(scoreLine(meta({ ageCompactions: 1 }))).toBeCloseTo(0.85 / 10, 10);
-		expect(scoreLine(meta({ ageCompactions: 6 }))).toBeCloseTo(0.2 / 10, 10);
-		expect(scoreLine(meta({ ageCompactions: 10 }))).toBeCloseTo(0.2 / 10, 10);
+		const denom = Math.sqrt(Math.max(TRUST_TOKEN_FLOOR, 10));
+		// age 0 -> 1.0; age 1 -> 0.85; age 6 -> 0.1 -> floored to 0.2; age 10 -> floor.
+		expect(scoreLine(meta({ ageCompactions: 0 }))).toBeCloseTo(1.0 / denom, 10);
+		expect(scoreLine(meta({ ageCompactions: 1 }))).toBeCloseTo(0.85 / denom, 10);
+		expect(scoreLine(meta({ ageCompactions: 6 }))).toBeCloseTo(0.2 / denom, 10);
+		expect(scoreLine(meta({ ageCompactions: 10 }))).toBeCloseTo(0.2 / denom, 10);
 	});
 
 	it("compounds supersessionCount as 0.85^n", () => {
-		expect(scoreLine(meta({ supersessionCount: 0 }))).toBeCloseTo(1 / 10, 10);
-		expect(scoreLine(meta({ supersessionCount: 1 }))).toBeCloseTo(0.85 / 10, 10);
-		expect(scoreLine(meta({ supersessionCount: 2 }))).toBeCloseTo(0.7225 / 10, 10);
-		expect(scoreLine(meta({ supersessionCount: 3 }))).toBeCloseTo(0.614125 / 10, 10);
+		const denom = Math.sqrt(Math.max(TRUST_TOKEN_FLOOR, 10));
+		expect(scoreLine(meta({ supersessionCount: 0 }))).toBeCloseTo(1 / denom, 10);
+		expect(scoreLine(meta({ supersessionCount: 1 }))).toBeCloseTo(0.85 / denom, 10);
+		expect(scoreLine(meta({ supersessionCount: 2 }))).toBeCloseTo(0.7225 / denom, 10);
+		expect(scoreLine(meta({ supersessionCount: 3 }))).toBeCloseTo(0.614125 / denom, 10);
 	});
 
-	it("divides by tokenCount, with a floor of 1 (zero-token lines do not explode)", () => {
+	it("divides by sqrt(max(TRUST_TOKEN_FLOOR, tokenCount)) (zero-token lines use floor)", () => {
 		const base = meta({ kind: "question", provenance: "user-asserted", tokenCount: 72 });
 		// 0.6 * 1.2 = 0.72
-		expect(scoreLine(base)).toBeCloseTo(0.72 / 72, 12);
-		expect(scoreLine({ ...base, tokenCount: 0 })).toBeCloseTo(0.72 / 1, 12);
-		expect(scoreLine({ ...base, tokenCount: 1 })).toBeCloseTo(0.72 / 1, 12);
+		expect(scoreLine(base)).toBeCloseTo(0.72 / Math.sqrt(72), 12);
+		expect(scoreLine({ ...base, tokenCount: 0 })).toBeCloseTo(0.72 / Math.sqrt(TRUST_TOKEN_FLOOR), 12);
+		expect(scoreLine({ ...base, tokenCount: 1 })).toBeCloseTo(0.72 / Math.sqrt(TRUST_TOKEN_FLOOR), 12);
 	});
 
 	it("multiplies all four factors together (composite case)", () => {
@@ -103,8 +109,18 @@ describe("P2.1 scoreLine — §2.2 constants and formula (numeric)", () => {
 			supersessionCount: 1, // 0.85
 			tokenCount: 100,
 		});
-		// 1.0 * 0.8 * 0.55 * 0.85 = 0.374 → /100
-		expect(scoreLine(composite)).toBeCloseTo(0.374 / 100, 10);
+		// 1.0 * 0.8 * 0.55 * 0.85 = 0.374 -> /sqrt(100)
+		expect(scoreLine(composite)).toBeCloseTo(0.374 / Math.sqrt(100), 10);
+	});
+
+	it("P1.1 regression: 80-tok user-asserted decision beats 5-tok stale tool-derived event", () => {
+		const decision = scoreLine(
+			meta({ kind: "decision", provenance: "user-asserted", ageCompactions: 0, tokenCount: 80 }),
+		);
+		const staleEvent = scoreLine(
+			meta({ kind: "event", provenance: "tool-derived", ageCompactions: 4, tokenCount: 5 }),
+		);
+		expect(decision).toBeGreaterThan(staleEvent);
 	});
 });
 
@@ -175,6 +191,25 @@ describe("P2.1 packKnapsack — greedy, budget-bounded, deterministic", () => {
 		const oversized = packKnapsack([line("2026-05-02T10:00:01", "assertion", 50)], 5);
 		expect(oversized.packed).toEqual([]);
 		expect(oversized.evicted).toHaveLength(1);
+	});
+
+	it("P1.1 regression: under tight budget, keeps 45-60 tok user-asserted decision over trivial 4-5 tok events", () => {
+		const decisionLine: KnapsackLine = {
+			timestamp: "2026-05-02T10:00:05",
+			meta: meta({ kind: "decision", provenance: "user-asserted", tokenCount: 55 }),
+		};
+		const trivialEvents: KnapsackLine[] = [
+			{ timestamp: "2026-05-02T10:00:01", meta: meta({ kind: "event", provenance: "tool-derived", tokenCount: 4 }) },
+			{ timestamp: "2026-05-02T10:00:02", meta: meta({ kind: "event", provenance: "tool-derived", tokenCount: 5 }) },
+			{ timestamp: "2026-05-02T10:00:03", meta: meta({ kind: "event", provenance: "tool-derived", tokenCount: 4 }) },
+		];
+		const { packed, evicted } = packKnapsack([...trivialEvents, decisionLine], 55);
+		expect(packed.map((l) => l.timestamp)).toEqual(["2026-05-02T10:00:05"]);
+		expect(evicted.map((l) => l.timestamp).sort()).toEqual([
+			"2026-05-02T10:00:01",
+			"2026-05-02T10:00:02",
+			"2026-05-02T10:00:03",
+		]);
 	});
 });
 

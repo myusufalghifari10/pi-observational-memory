@@ -74,6 +74,22 @@ export default function observationalMemory(pi: ExtensionAPI): void {
 		runtime.refreshCost(ctx.sessionManager.getEntries() as Entry[]);
 	});
 
+	pi.on("session_tree", (_event: unknown, ctx: any) => {
+		// P0.1: branch navigation via /tree invalidates any in-flight worker dispatched for the
+		// previous branch so its result cannot commit a foreign coversUpToId onto this branch.
+		runtime.generation += 1;
+		runtime.abortAllWorkers();
+		runtime.dispatchedCoversUpToId = undefined;
+		runtime.failedSlices = [];
+		runtime.sliceAttemptCounts.clear();
+		const branch = ctx.sessionManager.getBranch() as Entry[];
+		runtime.enabled = readGateFromLedger(branch);
+		if (runtime.enabled) runtime.memoryRoot = collectRunsGuarded(ctx);
+		attachIfEnabled(ctx);
+		runtime.refreshFooterGauges(branch, ctx.getContextUsage?.()?.tokens ?? null);
+		runtime.refreshCost(ctx.sessionManager.getEntries() as Entry[]);
+	});
+
 	pi.on("session_shutdown", () => {
 		// Teardown invalidates in-flight workers FIRST (generation bump), so a completion that lands
 		// during teardown is discarded as stale instead of burning circuit-breaker state or notifying

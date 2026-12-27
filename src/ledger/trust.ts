@@ -5,7 +5,7 @@
  *
  * scoreLine(meta) =
  *   (KIND_W[kind] * PROV_W[provenance] * max(0.2, 1 - ageCompactions*0.15) * 0.85^supersessionCount)
- *   / max(1, tokenCount)
+ *   / sqrt(max(TRUST_TOKEN_FLOOR, tokenCount))
  *
  * All metadata is DERIVED from the folded ledger at call time (zero persisted state):
  * - supersessionCount: how many times a line appears as the LOSING side of a pair.
@@ -39,6 +39,8 @@ export const STALENESS_DECAY = 0.15;
 export const STALENESS_FLOOR = 0.2;
 /** Supersession compounding (plan §2.2). */
 export const SUPERSESSION_DECAY = 0.85;
+/** Sublinear length floor for token normalization in scoreLine. */
+export const TRUST_TOKEN_FLOOR = 20;
 
 export type LineMeta = {
 	kind: ObservationKind;
@@ -66,7 +68,7 @@ export function scoreLine(meta: LineMeta): number {
 	const provWeight = PROV_W[meta.provenance] ?? PROV_W["model-distilled"];
 	const staleness = Math.max(STALENESS_FLOOR, 1 - meta.ageCompactions * STALENESS_DECAY);
 	const compounding = Math.pow(SUPERSESSION_DECAY, meta.supersessionCount);
-	return (kindWeight * provWeight * staleness * compounding) / Math.max(1, meta.tokenCount);
+	return (kindWeight * provWeight * staleness * compounding) / Math.sqrt(Math.max(TRUST_TOKEN_FLOOR, meta.tokenCount));
 }
 
 /**

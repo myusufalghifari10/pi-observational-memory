@@ -64,6 +64,11 @@ function isCustomEntry(entry: Entry, customType: string): boolean {
  * use first-valid-record-wins semantics keyed by their timestamp-id. Drops are tombstones
  * and are retained even when the dropped timestamp is unknown at fold time. Because the
  * fold is over the supplied branch path, short-term memory rolls back natively under `/tree`.
+ *
+ * Branch-switch isolation for dangling `coversUpToId` values is intentionally enforced at the
+ * source (`session_tree` state reset + `projection.ts`'s `isCoveredAtOrBefore` filter) rather
+ * than inside `foldLedger`, because unit fixtures omit source entries for synthetic
+ * `OM_OBSERVATIONS_RECORDED` records.
  */
 export function foldLedger(entries: Entry[], options: FoldLedgerOptions = {}): FoldedLedger {
 	const observationsByTimestamp = new Map<string, Observation>();

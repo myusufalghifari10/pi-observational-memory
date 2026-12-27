@@ -8,6 +8,9 @@ export const RENDER_BUDGET_TOKENS = 18_000;
 /** §2.6 top-k for section [5] — at most this many RELEVANT MEMORY lines render. */
 export const RELEVANT_TOP_K = 5;
 
+/** Length floor for normalized lexical relevance scoring in section [5]. */
+export const RELEVANCE_LENGTH_FLOOR = 8;
+
 /** Max members kept in a single supersession belief unit; older members degrade to singletons. */
 export const MAX_BELIEF_CHAIN = 4;
 
@@ -69,14 +72,16 @@ export type ScoredLine = {
 };
 
 function sharedWith(queryTokens: ReadonlySet<string>, text: string): number {
+	const textTokens = identifierTokens(text);
+	if (queryTokens.size === 0 || textTokens.size === 0) return 0;
 	let shared = 0;
-	for (const token of identifierTokens(text)) if (queryTokens.has(token)) shared++;
-	return shared;
+	for (const token of textTokens) if (queryTokens.has(token)) shared++;
+	return shared === 0 ? 0 : shared / Math.sqrt(Math.max(RELEVANCE_LENGTH_FLOOR, textTokens.size));
 }
 
 /**
- * §2.6 pure lexical relevance — the shared-identifier count between query and text,
- * using the SAME tokenizer as §2.2 (`supersede.identifierTokens`; never duplicated).
+ * §2.6 pure lexical relevance: length-normalized shared-identifier score between query
+ * and text, using the SAME tokenizer as §2.2 (`supersede.identifierTokens`; never duplicated).
  * No embeddings, no clock: deterministic by construction (C3).
  */
 export function relevanceScore(query: string, text: string): number {
@@ -455,10 +460,12 @@ export function renderSummaryV2(input: RenderSummaryV2Input): { summary: string;
 		const rankedUnits = units.map((unit) => {
 			const winner =
 				unit.members.find((member) => member.timestamp === unit.terminal) ?? unit.members[unit.members.length - 1];
+			const winnerMeta = meta.get(winner.timestamp)!;
+			const unitTokens = unit.members.reduce((sum, member) => sum + (meta.get(member.timestamp)?.tokenCount ?? 0), 0);
 			return {
 				timestamp: unit.members[0].timestamp, // tie-break: the unit's earliest member
-				score: scoreLine(meta.get(winner.timestamp)!),
-				tokens: unit.members.reduce((sum, member) => sum + (meta.get(member.timestamp)?.tokenCount ?? 0), 0),
+				score: scoreLine({ ...winnerMeta, tokenCount: unitTokens }),
+				tokens: unitTokens,
 				unit,
 			};
 		});

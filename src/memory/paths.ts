@@ -10,6 +10,7 @@
  *
  * All writes are atomic (temp + rename) so a reader never sees a half-written file.
  */
+import { createHash } from "node:crypto";
 import {
 	copyFileSync,
 	existsSync,
@@ -627,4 +628,46 @@ export function discardStaging(roots: StagingRoots | undefined): void {
 	} catch {
 		/* best-effort cleanup */
 	}
+}
+
+/**
+ * Snapshot durable files under `root` as a map of POSIX relative path to SHA-256 hex digest.
+ * Skips dot-prefixed entries (such as `.runs/`), symlinks, and root `INDEX.md`.
+ */
+export function snapshotDurableTree(root: string): Map<string, string> {
+	const out = new Map<string, string>();
+	if (!root || !existsSync(root)) return out;
+	const walk = (dir: string, relPrefix: string): void => {
+		for (const name of readdirSync(dir)) {
+			if (name.startsWith(".")) continue;
+			const nextRel = relPrefix ? `${relPrefix}/${name}` : name;
+			if (nextRel === INDEX_FILENAME) continue;
+			const full = join(dir, name);
+			let st;
+			try {
+				st = lstatSync(full);
+			} catch {
+				continue;
+			}
+			if (st.isSymbolicLink()) continue;
+			if (st.isDirectory()) {
+				walk(full, nextRel);
+				continue;
+			}
+			if (!st.isFile()) continue;
+			const hash = createHash("sha256").update(readFileSync(full)).digest("hex");
+			out.set(nextRel, hash);
+		}
+	};
+	walk(root, "");
+	return out;
+}
+
+/** True iff any durable file was added, deleted, or modified between two snapshots. */
+export function hasDurableChanges(before: Map<string, string>, after: Map<string, string>): boolean {
+	if (before.size !== after.size) return true;
+	for (const [path, hash] of before) {
+		if (after.get(path) !== hash) return true;
+	}
+	return false;
 }

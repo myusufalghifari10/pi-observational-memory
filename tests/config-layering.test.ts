@@ -129,4 +129,12 @@ describe("P3.4 frequency flip — explicit user config still wins (L12)", () => 
 		expect(merged.renderBudgetTokens).toBe(30_000);
 		expect(merged.relevantTopK).toBe(8);
 	});
+
+	it("supports workerTimeoutMs default 240_000, positive override, and 0 to disable", () => {
+		expect(DEFAULTS.workerTimeoutMs).toBe(240_000);
+		expect(mergeSettingsConfig({}, {}).workerTimeoutMs).toBe(240_000);
+		expect(mergeSettingsConfig({ workerTimeoutMs: 60_000 }, {}).workerTimeoutMs).toBe(60_000);
+		expect(mergeSettingsConfig({ workerTimeoutMs: 60_000 }, { workerTimeoutMs: 0 }).workerTimeoutMs).toBe(0);
+		expect(mergeSettingsConfig({ workerTimeoutMs: -5 }, {}).workerTimeoutMs).toBe(240_000);
+	});
 });

@@ -209,4 +209,46 @@ describe("P1.3 supersession detector", () => {
 		expect(hasSupersessionSignal("plain statement", new Set(["a", "b", "c", "d", "e"]), new Set(["a", "b", "f", "g", "h"]), 2)).toBe(false);
 		expect(hasSupersessionSignal("switched from x", new Set(["a", "b", "c", "d", "e"]), new Set(["a", "b", "f", "g", "h"]), 2)).toBe(true);
 	});
+
+	it("P1.2 regression: Indonesian stop words do not pair unrelated observations", () => {
+		const older = [
+			obs("2026-05-02T10:00:00", "Yang untuk tidak dengan ini deploy pipeline berjalan lancar", "assertion"),
+		];
+		const incoming = [
+			obs("2026-05-02T11:00:00", "Yang untuk tidak dengan ini validasi auth sudah aktif", "assertion"),
+		];
+		expect(detectSupersessions(incoming, older)).toEqual([]);
+	});
+
+	it("P1.2 regression: bare 'over' does not trigger false supersession", () => {
+		const older = [
+			obs("2026-05-02T10:00:00", "Service handles HTTP keepalive timeout across backend workers cleanly", "assertion"),
+		];
+		const incoming = [
+			obs("2026-05-02T11:00:00", "Client sends requests over HTTP keepalive connections during batch upload", "decision"),
+		];
+		expect(SUPERSESSION_CUE_RE.test("requests over HTTP")).toBe(false);
+		expect(detectSupersessions(incoming, older)).toEqual([]);
+	});
+
+	it("P1.2 regression: Indonesian supersession cues produce valid pairs", () => {
+		const older = [
+			obs(
+				"2026-05-02T10:00:00",
+				"Aplikasi frontend menggunakan React Query caching untuk sinkronisasi data server SWR",
+				"preference",
+			),
+		];
+		const incoming = [
+			obs(
+				"2026-05-02T11:00:00",
+				"User ganti ke React Query, bukan lagi SWR untuk manajemen state server kompleks",
+				"decision",
+			),
+		];
+		expect(detectSupersessions(incoming, older)).toHaveLength(1);
+		for (const cue of ["ganti ke", "diganti", "ubah ke", "diubah ke", "bukan lagi", "pindah dari", "pindah ke", "batal", "revisi"]) {
+			expect(SUPERSESSION_CUE_RE.test(cue), `cue=${cue}`).toBe(true);
+		}
+	});
 });

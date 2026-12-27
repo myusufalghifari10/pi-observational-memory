@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 
 import { buildCompactionProjection, renderSummary } from "../src/ledger/index.js";
-import { canSkipObserverWait, snapCutoff, snapFirstKeptEntryId } from "../src/hooks/compaction-hook.js";
+import {
+	buildFallbackUnobservedGap,
+	canSkipObserverWait,
+	snapCutoff,
+	snapFirstKeptEntryId,
+} from "../src/hooks/compaction-hook.js";
 import {
 	observation,
 	observationsDroppedEntry,
@@ -219,5 +224,46 @@ describe("P3.2 flush-ack gate (§2.4)", () => {
 		// gap boundary accepted; dropped-refusal here is incidental (delta 0 either
 		// way) — the real filter guards are (a) and (c).
 		expect(a.firstKeptId).toBe("raw-4");
+	});
+});
+
+describe("P0.3 maxTailTokens cap and fallback unobserved gap", () => {
+	it("skips acked boundaries whose tail exceeds maxTailTokens", () => {
+		const branch = [
+			rawMessage("raw-1", body),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-1" }),
+			rawMessage("raw-2", body),
+			rawMessage("raw-3", body),
+			rawMessage("raw-4", body),
+			rawMessage("raw-5", body),
+		];
+		// Tail after raw-1 is 40 tokens. With maxTailTokens=25, boundary must be skipped.
+		const snapped = snapCutoff(branch, "raw-5", 35, 25);
+		expect(snapped).toEqual({ firstKeptId: "raw-5", tail: undefined });
+	});
+
+	it("synthesizes an attempts:2 Gap when unobserved entries exist strictly before cutoff", () => {
+		const branch = [
+			rawMessage("raw-1", body),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-1" }),
+			rawMessage("raw-2", body),
+			rawMessage("raw-3", body),
+			rawMessage("raw-4", body),
+		];
+		const gap = buildFallbackUnobservedGap(branch, "raw-4");
+		expect(gap).toBeDefined();
+		expect(gap?.afterEntryId).toBe("raw-1");
+		expect(gap?.coversUpToId).toBe("raw-3");
+		expect(gap?.attempts).toBe(2);
+	});
+
+	it("returns undefined when all source entries before cutoff are already covered", () => {
+		const branch = [
+			rawMessage("raw-1", body),
+			rawMessage("raw-2", body),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-2" }),
+			rawMessage("raw-3", body),
+		];
+		expect(buildFallbackUnobservedGap(branch, "raw-3")).toBeUndefined();
 	});
 });

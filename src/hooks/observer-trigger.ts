@@ -482,7 +482,13 @@ async function dispatchObserver(
 			kickoffPrompt: userText,
 		});
 		const env = buildWorkerEnv("observer", { sandboxRoot: runtime.memoryRoot, runId });
-		const exit = await spawnWorker({ argv, cwd: runtime.memoryRoot, env, signal: controller.signal });
+		const exit = await spawnWorker({
+			argv,
+			cwd: runtime.memoryRoot,
+			env,
+			signal: controller.signal,
+			timeoutMs: runtime.config.workerTimeoutMs,
+		});
 		// P0.1: the session may have been replaced while the worker ran. Discard silently —
 		// no cost append, no observations, no toasts, no retry bookkeeping (no retry, no error).
 		if (!isCurrentSession(runtime, gen)) {

@@ -35,7 +35,17 @@ import {
 } from "../ledger/index.js";
 import { nowTimestamp } from "../ledger/serialize.js";
 import { renderIndexFile } from "../memory/index-render.js";
-import { atomicWrite, indexPath, listStrats, listTopics, readJourney } from "../memory/paths.js";
+import {
+	atomicWrite,
+	hasDurableChanges,
+	indexPath,
+	listStrats,
+	listTopics,
+	readDeaths,
+	readJourney,
+	readState,
+	snapshotDurableTree,
+} from "../memory/paths.js";
 import type { Runtime } from "../runtime.js";
 import { buildWorkerArgv, buildWorkerEnv, spawnWorker } from "../spawn/launch.js";
 import {
@@ -75,6 +85,8 @@ export function buildConsolidatorPrompt(memoryRoot: string, promote: Observation
 		strats.length > 0
 			? `===== CURRENT STRATS (.memory/strats/ — existing procedural workflows) =====\n${renderStratLines(strats).join("\n")}\n===== END STRATS =====\n\n`
 			: "";
+	const state = readState(memoryRoot);
+	const deathsText = readDeaths(memoryRoot);
 	const journeyText = readJourney(memoryRoot);
 	const journeyWords = Math.round((journeyTargetTokens * 3) / 4);
 	const obsLines = sortObservations(promote).map(observationToLine).join("\n");
@@ -86,6 +98,12 @@ export function buildConsolidatorPrompt(memoryRoot: string, promote: Observation
 		`${indexText}\n` +
 		"===== END MEMORY INDEX =====\n\n" +
 		stratsBlock +
+		"===== CURRENT STATE (.memory/STATE.md: live task state) =====\n" +
+		`${state?.body ?? "(empty: no state yet; create one with all 7 required headings)"}\n` +
+		"===== END STATE =====\n\n" +
+		"===== CURRENT DEATHS (.memory/DEATHS.md: rejected approaches; append only) =====\n" +
+		`${deathsText ?? "(empty: no rejected approaches yet)"}\n` +
+		"===== END DEATHS =====\n\n" +
 		"===== CURRENT JOURNEY (.memory/JOURNEY.md — the running descriptive project history) =====\n" +
 		`${journeyText ?? "(empty — no journey yet; start one)"}\n` +
 		"===== END JOURNEY =====\n\n" +
@@ -156,6 +174,7 @@ async function dispatchConsolidator(
 		// (work === live) is the in-place fallback when the tree cannot be prepared. Inside the try so
 		// even a pathological failure here unwinds through the catch/finally (flags always reset).
 		const staging = runtime.beginStaging();
+		const beforeSnapshot = snapshotDurableTree(staging.work);
 		const prompt = buildConsolidatorPrompt(runtime.memoryRoot, promote, runtime.config.journeyTargetTokens);
 		const argv = buildWorkerArgv({
 			model: runtime.config.models.consolidator,
@@ -165,7 +184,13 @@ async function dispatchConsolidator(
 		// Sandbox + cwd = the work generation; `.runs/` IPC stays on the LIVE root so the orchestrator
 		// reads this run's cost through the path it always uses.
 		const env = buildWorkerEnv("consolidator", { sandboxRoot: staging.work, ipcRoot: runtime.memoryRoot, runId });
-		const exit = await spawnWorker({ argv, cwd: staging.work, env, signal: controller.signal });
+		const exit = await spawnWorker({
+			argv,
+			cwd: staging.work,
+			env,
+			signal: controller.signal,
+			timeoutMs: runtime.config.workerTimeoutMs,
+		});
 		// P0.1: session replaced while the worker ran — discard silently (no cost, no tombstone,
 		// no INDEX rewrite, no toasts).
 		if (!isCurrentSession(runtime, gen)) {
@@ -176,6 +201,10 @@ async function dispatchConsolidator(
 		recordWorkerCost(pi, runtime, ctx, "consolidator", runId, gen);
 		if (exit.code !== 0) {
 			throw new Error(`consolidator exited with code ${exit.code}${exit.stderr ? `: ${exit.stderr.trim().slice(0, 200)}` : ""}`);
+		}
+		const afterSnapshot = snapshotDurableTree(staging.work);
+		if (promote.length > 0 && !hasDurableChanges(beforeSnapshot, afterSnapshot)) {
+			throw new Error("consolidator exited 0 without modifying any durable memory files; batch kept for re-fold");
 		}
 
 		// Trust the consolidator: on clean exit it has folded (or discarded) everything we handed it.
