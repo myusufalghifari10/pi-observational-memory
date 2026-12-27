@@ -7,9 +7,10 @@
  * project path in `~/.pi/agent/sessions` and is openable in the session browser.
  */
 import { spawn } from "node:child_process";
-import { mkdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ConfiguredModel } from "../config.js";
 import { runCostPath, runResultPath } from "./runs.js";
 
@@ -37,13 +38,162 @@ export function resolvePiBinary(): { command: string; baseArgs: string[] } {
 	return { command: "pi", baseArgs: [] };
 }
 
+const EXT_FILE_RE = /\.(?:ts|js|mjs|cjs)$/i;
+const INDEX_FILES = ["index.ts", "index.js", "index.mjs", "index.cjs"] as const;
+const MAX_EXTENSION_SCAN_BYTES = 2 * 1024 * 1024;
+
+function escapeRegex(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function canonicalPath(filePath: string): string {
+	try {
+		return realpathSync(filePath);
+	} catch {
+		return resolve(filePath);
+	}
+}
+
+function resolveExtensionEntrypoints(targetPath: string): string[] {
+	if (!existsSync(targetPath)) return [];
+	let st;
+	try {
+		st = statSync(targetPath);
+	} catch {
+		return [];
+	}
+	if (st.isFile()) return EXT_FILE_RE.test(targetPath) ? [targetPath] : [];
+	if (!st.isDirectory()) return [];
+
+	const pkgPath = join(targetPath, "package.json");
+	if (existsSync(pkgPath)) {
+		try {
+			const pkg = JSON.parse(readFileSync(pkgPath, "utf-8")) as { pi?: { extensions?: unknown } };
+			if (Array.isArray(pkg.pi?.extensions)) {
+				const entries = pkg.pi.extensions
+					.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+					.map((item) => resolve(targetPath, item))
+					.filter((entry) => existsSync(entry));
+				if (entries.length > 0) return entries;
+			}
+		} catch {
+			// fall through to index.* lookup
+		}
+	}
+
+	for (const indexFile of INDEX_FILES) {
+		const candidate = join(targetPath, indexFile);
+		if (existsSync(candidate)) return [candidate];
+	}
+	return [];
+}
+
+function fileRegistersProvider(filePath: string, provider: string): boolean {
+	try {
+		const st = statSync(filePath);
+		if (!st.isFile() || st.size > MAX_EXTENSION_SCAN_BYTES) return false;
+		const content = readFileSync(filePath, "utf-8");
+		const escaped = escapeRegex(provider);
+		const namedRe = new RegExp(`\\bregisterProvider\\s*\\(\\s*["'\`]${escaped}["'\`]`);
+		if (namedRe.test(content)) return true;
+		const objectRe = new RegExp(
+			`\\bregister(?:Native)?Provider\\s*\\(\\s*\\{[\\s\\S]{0,240}?\\bid\\s*:\\s*["'\`]${escaped}["'\`]`,
+		);
+		return objectRe.test(content);
+	} catch {
+		return false;
+	}
+}
+
+function extensionRegistersProvider(entryPath: string, provider: string, extensionsRoot: string): boolean {
+	if (fileRegistersProvider(entryPath, provider)) return true;
+	const parentDir = dirname(entryPath);
+	if (canonicalPath(parentDir) === canonicalPath(extensionsRoot)) return false;
+	const dirName = basename(parentDir).toLowerCase();
+	const target = provider.toLowerCase();
+	if (dirName !== target && dirName !== `${target}-provider` && dirName !== `pi-${target}`) {
+		return false;
+	}
+	try {
+		for (const entry of readdirSync(parentDir, { withFileTypes: true })) {
+			if (!entry.isFile() || !EXT_FILE_RE.test(entry.name)) continue;
+			const sibling = join(parentDir, entry.name);
+			if (canonicalPath(sibling) === canonicalPath(entryPath)) continue;
+			if (fileRegistersProvider(sibling, provider)) return true;
+		}
+	} catch {
+		// ignore unreadable directory
+	}
+	return false;
+}
+
+/**
+ * Workers spawn with `--no-extensions` to keep ambient tools/hooks out, which also drops
+ * extension-registered providers (e.g. `mirage`, `oasis`). Scan configured/global extensions
+ * statically for `registerProvider("<provider>", ...)` so only the needed provider extension(s)
+ * are passed explicitly via `-e`.
+ */
+export function resolveProviderExtensionPaths(
+	provider: string,
+	opts: { agentDir?: string } = {},
+): string[] {
+	const trimmed = provider.trim();
+	if (!trimmed) return [];
+	const agentDir = opts.agentDir ?? getAgentDir();
+	const extensionsRoot = join(agentDir, "extensions");
+	const candidates: string[] = [];
+	const seen = new Set<string>();
+	const addEntry = (entryPath: string) => {
+		const canon = canonicalPath(entryPath);
+		if (seen.has(canon)) return;
+		seen.add(canon);
+		candidates.push(entryPath);
+	};
+
+	const settingsPath = join(agentDir, "settings.json");
+	if (existsSync(settingsPath)) {
+		try {
+			const settings = JSON.parse(readFileSync(settingsPath, "utf-8")) as { extensions?: unknown };
+			if (Array.isArray(settings.extensions)) {
+				for (const raw of settings.extensions) {
+					if (typeof raw !== "string" || !raw.trim()) continue;
+					const resolved = resolve(agentDir, raw.trim());
+					for (const entry of resolveExtensionEntrypoints(resolved)) addEntry(entry);
+				}
+			}
+		} catch {
+			// ignore malformed settings.json
+		}
+	}
+
+	if (existsSync(extensionsRoot)) {
+		try {
+			for (const entry of readdirSync(extensionsRoot, { withFileTypes: true })) {
+				const fullPath = join(extensionsRoot, entry.name);
+				if (entry.isFile() && EXT_FILE_RE.test(entry.name)) {
+					addEntry(fullPath);
+				} else if (entry.isDirectory()) {
+					for (const resolved of resolveExtensionEntrypoints(fullPath)) addEntry(resolved);
+				}
+			}
+		} catch {
+			// ignore unreadable extensions dir
+		}
+	}
+
+	return candidates.filter((entryPath) => extensionRegistersProvider(entryPath, trimmed, extensionsRoot));
+}
+
 export function buildWorkerArgv(opts: {
 	model: ConfiguredModel;
 	sessionName: string;
 	kickoffPrompt: string;
 	agentExtensionPath?: string;
+	providerExtensionPaths?: string[];
 }): string[] {
 	const pi = resolvePiBinary();
+	const agentExt = opts.agentExtensionPath ?? AGENT_EXTENSION_PATH;
+	const providerExts = opts.providerExtensionPaths ?? resolveProviderExtensionPaths(opts.model.provider);
 	const args = [
 		...pi.baseArgs,
 		"--no-extensions",
@@ -55,7 +205,14 @@ export function buildWorkerArgv(opts: {
 		modelArg(opts.model),
 	];
 	if (opts.model.thinking) args.push("--thinking", opts.model.thinking);
-	args.push("-e", opts.agentExtensionPath ?? AGENT_EXTENSION_PATH);
+	args.push("-e", agentExt);
+	const seenExt = new Set([canonicalPath(agentExt)]);
+	for (const extPath of providerExts) {
+		const canon = canonicalPath(extPath);
+		if (seenExt.has(canon)) continue;
+		seenExt.add(canon);
+		args.push("-e", extPath);
+	}
 	args.push("-n", opts.sessionName);
 	// Node's spawn() rejects any argv containing NUL (execve cannot carry one). The kickoff
 	// prompt embeds raw conversation content verbatim, and that content is untrusted input —

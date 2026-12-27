@@ -1,9 +1,16 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { AGENT_EXTENSION_PATH, buildWorkerArgv, buildWorkerEnv, modelArg, spawnWorker } from "../src/spawn/launch.js";
+import {
+	AGENT_EXTENSION_PATH,
+	buildWorkerArgv,
+	buildWorkerEnv,
+	modelArg,
+	resolveProviderExtensionPaths,
+	spawnWorker,
+} from "../src/spawn/launch.js";
 import { readObserverResult, runResultPath, runsDir, writeObserverResult } from "../src/spawn/runs.js";
 import { registerObserverTool } from "../agent/observer/tool.js";
 
@@ -33,6 +40,51 @@ describe("launch argv + env", () => {
 	it("omits --thinking when no level is configured", () => {
 		const argv = buildWorkerArgv({ model: { provider: "x", id: "y" }, sessionName: "n", kickoffPrompt: "p" });
 		expect(argv).not.toContain("--thinking");
+	});
+
+	it("passes provider extensions via -e after the worker extension and deduplicates", () => {
+		const providerExt = "/fake/extensions/mirage-provider/index.ts";
+		const argv = buildWorkerArgv({
+			model: { provider: "mirage", id: "gemini-helium-xhigh", thinking: "medium" },
+			sessionName: "om-observer-m",
+			kickoffPrompt: "go",
+			providerExtensionPaths: [AGENT_EXTENSION_PATH, providerExt, providerExt],
+		});
+		const eArgs: string[] = [];
+		for (let i = 0; i < argv.length - 1; i++) {
+			if (argv[i] === "-e") eArgs.push(argv[i + 1]!);
+		}
+		expect(eArgs).toEqual([AGENT_EXTENSION_PATH, providerExt]);
+	});
+
+	it("discovers extension-registered providers from agentDir extensions and settings.json without duplicates", () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "om-agent-dir-"));
+		try {
+			const mirageDir = join(agentDir, "extensions", "mirage-provider");
+			const otherDir = join(agentDir, "extensions", "unrelated-ext");
+			const customDir = join(agentDir, "custom-ext");
+			mkdirSync(mirageDir, { recursive: true });
+			mkdirSync(otherDir, { recursive: true });
+			mkdirSync(customDir, { recursive: true });
+
+			const mirageEntry = join(mirageDir, "index.ts");
+			const otherEntry = join(otherDir, "index.ts");
+			const customEntry = join(customDir, "oasis.ts");
+
+			writeFileSync(mirageEntry, `export default function (pi) { pi.registerProvider("mirage", { api: "mirage-mcp" }); }`);
+			writeFileSync(otherEntry, `export default function (pi) { pi.registerCommand("noop", {}); }`);
+			writeFileSync(customEntry, `export default function (pi) { pi.registerProvider('oasis', { api: 'openai' }); }`);
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({ extensions: [mirageEntry, customEntry] }),
+			);
+
+			expect(resolveProviderExtensionPaths("mirage", { agentDir })).toEqual([mirageEntry]);
+			expect(resolveProviderExtensionPaths("oasis", { agentDir })).toEqual([customEntry]);
+			expect(resolveProviderExtensionPaths("anthropic", { agentDir })).toEqual([]);
+		} finally {
+			rmSync(agentDir, { recursive: true, force: true });
+		}
 	});
 
 	it("formats the model arg as provider/id", () => {

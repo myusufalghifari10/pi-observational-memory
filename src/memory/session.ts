@@ -105,7 +105,10 @@ export function ensureSessionMemory(ctx: SessionCtx): string {
 		// observes a half-seeded directory.
 		const tmp = `${root}.seed-tmp-${process.pid}-${Date.now()}`;
 		try {
-			cpSync(parent, tmp, { recursive: true, filter: (src) => !isRunsPath(src) });
+			// dereference: true is required because staged consolidation turns a parent root into
+			// a symlink (`<parentId>` -> `<parentId>.g<N>`). Without it, cpSync copies the symlink
+			// itself, pointing the child directly at the parent's generation directory.
+			cpSync(parent, tmp, { recursive: true, dereference: true, filter: (src) => !isRunsPath(src) });
 			renameSync(tmp, root);
 		} catch {
 			try {

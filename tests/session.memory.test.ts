@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -77,6 +77,29 @@ describe("ensureSessionMemory", () => {
 		const parentFile = writeSessionFile("parent"); // no parent memory root on disk
 		const root = ensureSessionMemory(fakeCtx("child", { parentSession: parentFile }));
 		expect(existsSync(root)).toBe(false);
+	});
+
+	it("materializes a real directory (not a symlink) when the parent root is a generational symlink", () => {
+		const parentRoot = sessionMemoryRoot(cwd, "parent");
+		const parentGen1 = `${parentRoot}.g1`;
+		mkdirSync(join(parentGen1, ".runs"), { recursive: true });
+		writeFileSync(join(parentGen1, "auth.md"), "---\nid: auth\n---\nbody", "utf-8");
+		writeFileSync(join(parentGen1, "JOURNEY.md"), "## history", "utf-8");
+		writeFileSync(join(parentGen1, ".runs", "obs-1.cost.json"), "{}", "utf-8");
+		symlinkSync("parent.g1", parentRoot);
+
+		const parentFile = writeSessionFile("parent");
+		const root = ensureSessionMemory(fakeCtx("child", { parentSession: parentFile }));
+
+		expect(lstatSync(root).isSymbolicLink()).toBe(false);
+		expect(lstatSync(root).isDirectory()).toBe(true);
+		expect(readFileSync(join(root, "auth.md"), "utf-8")).toContain("body");
+		expect(readFileSync(join(root, "JOURNEY.md"), "utf-8")).toBe("## history");
+		expect(existsSync(join(root, ".runs"))).toBe(false);
+
+		// Simulating parent's next consolidation promote deleting the old .g1 generation must not break child.
+		rmSync(parentGen1, { recursive: true, force: true });
+		expect(readFileSync(join(root, "auth.md"), "utf-8")).toContain("body");
 	});
 });
 
