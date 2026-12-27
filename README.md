@@ -131,6 +131,55 @@ Optional worker model override (otherwise unset `models.*` falls back to built-i
 - Memory barrier, staged consolidation, write-verified tombstoning, retry-once-on-barrier-failure, and circuit-breaker recovery are fixed pipeline behavior. `workerTimeoutMs` defaults to `240_000` ms (4 min; set `0` to disable), sending `SIGTERM` followed by `SIGKILL` escalation.
 - `passive: true` (or `PI_OM_PASSIVE=true`) suppresses all triggering.
 
+### Recommended Profiles (1M-Context Models)
+
+Pick a profile based on your main model family. Both profiles keep `renderBudgetTokens == consolidateAtPoolTokens` (zero eviction dead zone before consolidation) and scale `tailTokens` / pool thresholds proportionally to the compaction cycle.
+
+| Parameter | Profile 1: All-Rounder *(Opus 5.6, Fable 5.2, GPT-6.3 Astra, mixed)* | Profile 2: Gemini 4 Neon / Carbon *(high-retention 1M)* |
+|---|---:|---:|
+| `chunkTokens` | `25000` | `25000` |
+| `poolTargetTokens` | `15000` | `18000` |
+| `consolidateAtPoolTokens` | `30000` | `35000` |
+| `compactAtContextTokens` | `380000` | `480000` |
+| `tailTokens` | `50000` | `60000` |
+| `journeyTargetTokens` | `2000` | `2000` |
+| `renderBudgetTokens` | `30000` | `35000` |
+| `relevantTopK` | `8` | `8` |
+| `workerTimeoutMs` | `240000` | `240000` |
+
+- **Profile 1 (All-Rounder):** Use when switching across Claude (Opus 5.6, Fable 5.2, Sonnet 5.6), OpenAI (GPT-6.3 Astra), and Gemini under one config. Stays close to Claude Code's ~367k auto-compact window while keeping `tailTokens = 2 x chunkTokens` (`±12.5k` max snap delta). *(If calling GPT-6.3 Astra directly on tiered API billing with the >272k 2x pricing cliff, lower `compactAtContextTokens` to `260000`, `tailTokens` to `40000`, `chunkTokens` to `20000`, `poolTargetTokens` to `12000`, and `consolidateAtPoolTokens` / `renderBudgetTokens` to `24000`.)*
+- **Profile 2 (Gemini 4 Neon / Carbon):** Use when running primarily on Gemini 4 Neon or Carbon. Exploits their stronger 256k-1M retention (aligned with `agy`'s 512k default) to extend prompt-cache lifetime and compact less often.
+
+**Profile 1 (`~/.pi/agent/settings.json`):**
+```json
+"observational-memory": {
+  "chunkTokens": 25000,
+  "poolTargetTokens": 15000,
+  "consolidateAtPoolTokens": 30000,
+  "compactAtContextTokens": 380000,
+  "tailTokens": 50000,
+  "journeyTargetTokens": 2000,
+  "renderBudgetTokens": 30000,
+  "relevantTopK": 8,
+  "workerTimeoutMs": 240000
+}
+```
+
+**Profile 2 (`~/.pi/agent/settings.json`):**
+```json
+"observational-memory": {
+  "chunkTokens": 25000,
+  "poolTargetTokens": 18000,
+  "consolidateAtPoolTokens": 35000,
+  "compactAtContextTokens": 480000,
+  "tailTokens": 60000,
+  "journeyTargetTokens": 2000,
+  "renderBudgetTokens": 35000,
+  "relevantTopK": 8,
+  "workerTimeoutMs": 240000
+}
+```
+
 ## Development
 
 ```bash
