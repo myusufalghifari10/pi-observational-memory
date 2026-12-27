@@ -138,6 +138,8 @@ if (register) {
 		compactAtContextTokens: 264000,
 		tailTokens: 30000,
 		journeyTargetTokens: 1000,
+		renderBudgetTokens: 18000,
+		relevantTopK: 5,
 		observerConcurrency: 4,
 		// Forced to true by the extension (the pipeline is sequential-only); seeded as the
 		// effective value so a fresh settings block does not claim a mode that no longer exists.
